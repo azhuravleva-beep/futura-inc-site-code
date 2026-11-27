@@ -453,6 +453,12 @@
     open: openPanel,
     close: function () { closePanel(false); },
     mounted: function () { return mounted; },
-    embeddedAllowed: embeddedAllowed
+    embeddedAllowed: embeddedAllowed,
+    /* Нажатие «показать видео» на заглушке: разрешает только видео,
+     * выбор по аналитике и рекламе остаётся за посетителем. */
+    allowEmbedded: function () {
+      setEmbedded(true);
+      if (embedBox) embedBox.checked = true;
+    }
   };
 })(window, document);
