@@ -26,6 +26,9 @@
  *   Journey     → JSON с путём по страницам до заявки (см. recordHop):
  *                 {"v":1,"visits":N,"hops":[{"u","h","ti","at","s"}]}.
  * Ту же сессию Clarity кладём в utm_term ссылок на Calendly: `clarity.<user>.<session>`.
+ * Id Clarity и путь по страницам — только при согласии на аналитику
+ * (window.FuturaConsent.analyticsAllowed()); без согласия поля пустые,
+ * а уже сохранённый путь стирается.
  *
  * Подключение — одной строкой в Webflow, Site settings → Custom code →
  * Footer code, на каждом сайте:
@@ -139,8 +142,18 @@
   // --- Clarity: какая сессия записи принадлежит этому человеку -------------
 
   var CLARITY_PROJECT = "xyo9afhexi";
-  var ID_RE = /^[A-Za-z0-9_-]+$/;
+  var ID_RE = /^[A-Za-z0-9]+$/; // id Clarity — base36
+  var CLARITY_SESSION_MS = 30 * 60 * 1000; // Setting.SessionTimeout в clarity-js
   var clarityMeta = null;
+
+  /** Id Clarity и путь по страницам — персональные данные: только при согласии на аналитику. */
+  function analyticsAllowed() {
+    try {
+      return !!(window.FuturaConsent && window.FuturaConsent.analyticsAllowed());
+    } catch (e) {
+      return false;
+    }
+  }
 
   /**
    * Спрашиваем у Clarity id пользователя и сессии. Сигнатура проверена по
@@ -151,6 +164,10 @@
    */
   function askClarity() {
     try {
+      if (!analyticsAllowed()) {
+        clarityMeta = null;
+        return;
+      }
       if (typeof window.clarity !== "function") return;
       window.clarity(
         "metadata",
@@ -177,19 +194,31 @@
     return "";
   }
 
-  /** Первая часть куки Clarity. Разделитель — `^` (новые версии) или `|` (старые), возможно в %-кодировке. */
-  function cookieHead(name) {
-    return readCookie(name).split(/\||\^|%7C|%5E/i)[0];
+  /** Части куки Clarity. Разделитель — `^` (новые версии) или `|` (старые), возможно в %-кодировке. */
+  function cookieParts(name) {
+    return readCookie(name).split(/\||\^|%7C|%5E/i);
   }
 
-  /** {p, u, s} или null, если Clarity не запускался. */
+  /**
+   * Сессия из куки `_clsk` = [sessionId, ts(мс, последняя активность), pageNum, ...].
+   * Clarity сам считает сессию закончившейся через 30 минут без активности,
+   * поэтому старая кука — это чужая запись, ссылку на неё не даём.
+   */
+  function freshSessionCookie() {
+    var parts = cookieParts("_clsk");
+    var age = Date.now() - Number(parts[1]);
+    return age >= 0 && age <= CLARITY_SESSION_MS ? parts[0] : "";
+  }
+
+  /** {p, u, s} или null, если нет согласия или Clarity не запускался. */
   function clarityIds() {
+    if (!analyticsAllowed()) return null;
     var u = clarityMeta && clarityMeta.userId;
     var s = clarityMeta && clarityMeta.sessionId;
     var p = clarityMeta && clarityMeta.projectId;
     if (!u || !s) {
-      u = cookieHead("_clck");
-      s = cookieHead("_clsk");
+      u = cookieParts("_clck")[0];
+      s = freshSessionCookie();
       p = "";
     }
     if (!ID_RE.test(u || "") || !ID_RE.test(s || "")) return null;
@@ -204,7 +233,8 @@
   // --- Journey: какие страницы человек прочитал до заявки -------------------
 
   var JOURNEY = "futura_journey";
-  var VISIT_GAP = 30 * 60 * 1000; // новый визит — после 30 минут без открытых страниц
+  var VISIT_GAP = 30 * 60 * 1000; // новый визит — после 30 минут, когда ни одна страница не была видна
+  var JOURNEY_TTL = 90 * 24 * 60 * 60 * 1000; // переходы старше 90 дней не читаем
   var MAX_HOPS = 15;
   var MAX_JSON = 3000;
   var journeyMem = null; // запасной экземпляр на случай, когда localStorage недоступен
@@ -220,7 +250,28 @@
       j = null;
     }
     if (!j || j.v !== 1 || !Array.isArray(j.hops)) j = journeyMem;
-    return j && j.v === 1 && Array.isArray(j.hops) ? j : { v: 1, visits: 0, hops: [] };
+    if (!j || j.v !== 1 || !Array.isArray(j.hops)) return { v: 1, visits: 0, hops: [] };
+    // Просроченные переходы отбрасываем при чтении; нет живых — счёт визитов с нуля.
+    var cutoff = Date.now() - JOURNEY_TTL;
+    j.hops = j.hops.filter(function (h) {
+      return h && Date.parse(h.at) >= cutoff; // NaN даёт false — битая запись тоже уходит
+    });
+    if (!j.hops.length) j.visits = 0;
+    return j;
+  }
+
+  /** Без согласия путь не ведём и не храним: стираем и сохранённое, и копию в памяти. */
+  function journeyAllowed() {
+    if (analyticsAllowed()) return true;
+    journeyMem = null;
+    curAt = "";
+    visStart = null;
+    try {
+      window.localStorage.removeItem(JOURNEY);
+    } catch (e) {
+      /* хранилище недоступно — хранить там и нечего */
+    }
+    return false;
   }
 
   /** Не больше 15 переходов и 3000 знаков: лишнее отрезаем с головы, свежее остаётся. */
@@ -247,17 +298,20 @@
 
   /** Записывает открытую страницу. Путь без query: в адресе бывают email и телефон. */
   function recordHop() {
+    if (!journeyAllowed()) return;
     var now = Date.now();
     var j = readJourney();
     var last = j.hops[j.hops.length - 1];
     var u = window.location.pathname;
     var h = String(window.location.hostname || "").replace(/^www\./, "");
-    var lastMs = last ? Date.parse(last.at) : NaN;
+    // Паузу меряем от конца последнего чтения (открыли + видимые секунды), а не от
+    // открытия: сорок минут на одной странице и клик дальше — всё ещё один визит.
+    var lastEnd = last ? Date.parse(last.at) + (last.s || 0) * 1000 : NaN;
 
     if (!j.visits) j.visits = 1;
-    else if (last && now - lastMs > VISIT_GAP) j.visits++;
+    else if (last && now - lastEnd > VISIT_GAP) j.visits++;
 
-    if (last && last.u === u && last.h === h && now - lastMs <= VISIT_GAP) {
+    if (last && last.u === u && last.h === h && now - lastEnd <= VISIT_GAP) {
       curAt = last.at; // перезагрузка той же страницы — новый переход не нужен
     } else {
       curAt = new Date(now).toISOString();
@@ -269,7 +323,7 @@
 
   /** Докладывает в запись текущей страницы секунды, пока она была видна. */
   function tickVisible() {
-    if (visStart === null || !curAt) return;
+    if (!journeyAllowed() || visStart === null || !curAt) return;
     var now = Date.now();
     var sec = Math.floor((now - visStart) / 1000);
     if (sec <= 0) return;
@@ -343,8 +397,9 @@
     // Свою же прежнюю метку (сессия могла смениться) пересчитываем при каждом вызове.
     var ids = clarityIds();
     var term = (touch.utm && touch.utm.utm_term) || (ids ? "clarity." + ids.u + "." + ids.s : "");
-    if (/^clarity\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(url.searchParams.get("utm_term") || "")) {
-      if (term) url.searchParams.delete("utm_term");
+    // Своя прежняя метка устарела или согласие отозвано — снимаем её и ставим заново, если есть чем.
+    if (/^clarity\.[A-Za-z0-9]+\.[A-Za-z0-9]+$/.test(url.searchParams.get("utm_term") || "")) {
+      url.searchParams.delete("utm_term");
     }
     set("utm_term", term);
 
@@ -383,7 +438,7 @@
 
     // Для карточки лида в чате: запись сессии и путь по страницам.
     setField(form, "Clarity-URL", clarityUrl());
-    setField(form, "Journey", serializeJourney(readJourney()));
+    setField(form, "Journey", journeyAllowed() ? serializeJourney(readJourney()) : "");
 
     // Ниже — в raw_json, для разбора руками.
     setField(form, "Source-First-At", touch.at || "");
@@ -426,6 +481,8 @@
       function (e) {
         if (e.target && e.target.tagName === "FORM") {
           askClarity();
+          // Согласие могли дать уже на этой странице: тогда её переход ещё не записан.
+          if (!curAt) recordHop();
           tickVisible(); // секунды текущей страницы должны попасть в заявку
           fill(e.target, firstTouch());
         }
