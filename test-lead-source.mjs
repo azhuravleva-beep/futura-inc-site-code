@@ -2,7 +2,7 @@
 import fs from "node:fs";
 import vm from "node:vm";
 
-const CODE = fs.readFileSync(process.env.HOME + "/futura-inc-site-code/lead-source.js", "utf8");
+const CODE = fs.readFileSync(new URL("./lead-source.js", import.meta.url), "utf8");
 
 function makeEl(tag) {
   return { tagName: tag.toUpperCase(), type: "", name: "", value: "", children: [],
@@ -19,41 +19,65 @@ function makeLink(href) {
            setAttribute(k, v) { this.attrs[k] = v; } };
 }
 
-function run({ url, referrer, store, linkHref = "https://calendly.com/a-karpenko-futura/30min" }) {
+// Часы для теста: Date ведёт себя как настоящий, но «сейчас» двигаем руками.
+function makeClock(startMs) {
+  const clock = { t: startMs };
+  clock.Date = class extends Date {
+    constructor(...a) { a.length ? super(...a) : super(clock.t); }
+    static now() { return clock.t; }
+  };
+  return clock;
+}
+
+function run({ url, referrer, store, linkHref = "https://calendly.com/a-karpenko-futura/30min",
+               title = "", cookie = "", clarity, clock = makeClock(Date.parse("2026-12-01T10:00:00Z")),
+               brokenStorage = false, visibility = "visible" }) {
   const form = makeEl("form");
   const link = makeLink(linkHref);
   const listeners = {};
+  const winListeners = {};
   const storage = { ...store };
+  const u = new URL(url);
+  const document = {
+    readyState: "complete",
+    referrer,
+    title,
+    cookie,
+    visibilityState: visibility,
+    documentElement: {},
+    querySelectorAll: (sel) => (String(sel).includes("calendly") ? [link] : [form]),
+    addEventListener: (t, f) => { listeners[t] = f; },
+    createElement: makeEl,
+  };
   const sandbox = {
-    URL, URLSearchParams, Date, JSON, console,
-    document: {
-      readyState: "complete",
-      referrer,
-      documentElement: {},
-      querySelectorAll: (sel) => (String(sel).includes("calendly") ? [link] : [form]),
-      addEventListener: (t, f) => { listeners[t] = f; },
-      createElement: makeEl,
-    },
+    URL, URLSearchParams, Date: clock.Date, JSON, console,
+    document,
     window: {
-      location: {
-        href: url,
-        search: new URL(url).search,
-        pathname: new URL(url).pathname,
-      },
-      localStorage: {
-        getItem: k => (k in storage ? storage[k] : null),
-        setItem: (k, v) => { storage[k] = v; },
-      },
+      location: { href: url, search: u.search, pathname: u.pathname, hostname: u.hostname },
+      localStorage: brokenStorage
+        ? { getItem() { throw new Error("denied"); }, setItem() { throw new Error("denied"); } }
+        : { getItem: k => (k in storage ? storage[k] : null), setItem: (k, v) => { storage[k] = v; } },
       MutationObserver: null,
       setTimeout,
+      addEventListener: (t, f) => { winListeners[t] = f; },
+      clarity,
     },
   };
-  sandbox.window.document = sandbox.document;
+  sandbox.window.document = document;
   vm.createContext(sandbox);
   vm.runInContext(CODE, sandbox);
-  const out = {};
-  form.children.forEach(c => { out[c.name] = c.value; });
-  return { fields: out, storage, calendly: link.getAttribute("href") };
+  const fields = () => {
+    const out = {};
+    form.children.forEach(c => { out[c.name] = c.value; });
+    return out;
+  };
+  const submit = () => listeners.submit({ target: form });
+  const click = () => listeners.click({ target: link });
+  const hide = () => { document.visibilityState = "hidden"; listeners.visibilitychange(); };
+  const show = () => { document.visibilityState = "visible"; listeners.visibilitychange(); };
+  return { fields: fields(), storage, calendly: link.getAttribute("href"),
+           clock, document, fieldsNow: fields, submit, click, hide, show,
+           pagehide: () => winListeners.pagehide(), link };
 }
 
 let fails = 0;
@@ -128,6 +152,168 @@ console.log("\n— 11. Чужую ссылку не трогаем");
 r = run({ url: "https://www.futura.inc/", referrer: "", store: {},
           linkHref: "https://calendly.com.evil.io/steal" });
 check("подделка под calendly.com не размечена", r.calendly, "https://calendly.com.evil.io/steal");
+
+
+// --- Journey и Clarity ------------------------------------------------------
+
+const MIN = 60 * 1000;
+const T0 = Date.parse("2026-12-01T10:00:00Z");
+const journey = (r) => JSON.parse(r.fieldsNow()["Journey"]);
+
+console.log("\n— 12. Journey: три страницы, потом пауза 31 минуту — второй визит");
+let clock = makeClock(T0);
+r = run({ url: "https://www.futura.inc/ru/jurisdictions/oman?email=a@b.c", referrer: "", store: {}, title: "Оман", clock });
+let jstore = r.storage;
+clock.t += 2 * MIN;
+r = run({ url: "https://futura.law/services/dubai", referrer: "", store: jstore, title: "Дубай", clock });
+jstore = r.storage;
+clock.t += 3 * MIN;
+r = run({ url: "https://www.futura.inc/contacts", referrer: "", store: jstore, title: "Контакты", clock });
+jstore = r.storage;
+let j = journey(r);
+check("hops", j.hops.length, 3);
+check("visits после трёх страниц подряд", j.visits, 1);
+check("u без query", j.hops[0].u, "/ru/jurisdictions/oman");
+check("h без www", j.hops[0].h, "futura.inc");
+check("h без www и у другого хоста", j.hops[1].h, "futura.law");
+check("ti", j.hops[2].ti, "Контакты");
+check("at — ISO", j.hops[0].at, "2026-12-01T10:00:00.000Z");
+check("новейший переход последний", j.hops[2].u, "/contacts");
+clock.t += 31 * MIN;
+r = run({ url: "https://www.futura.inc/", referrer: "", store: jstore, title: "Главная", clock });
+jstore = r.storage;
+j = journey(r);
+check("visits после паузы 31 минуту", j.visits, 2);
+check("hops стало 4", j.hops.length, 4);
+check("v", j.v, 1);
+
+console.log("\n— 13. Перезагрузка той же страницы переход не добавляет");
+clock = makeClock(T0);
+r = run({ url: "https://www.futura.inc/contacts", referrer: "", store: {}, title: "Контакты", clock });
+jstore = r.storage;
+clock.t += 5 * MIN;
+r = run({ url: "https://www.futura.inc/contacts", referrer: "", store: jstore, title: "Контакты", clock });
+jstore = r.storage;
+j = journey(r);
+check("hops по-прежнему 1", j.hops.length, 1);
+check("visits по-прежнему 1", j.visits, 1);
+check("at — от первого открытия", j.hops[0].at, "2026-12-01T10:00:00.000Z");
+clock.t += 31 * MIN;
+r = run({ url: "https://www.futura.inc/contacts", referrer: "", store: jstore, title: "Контакты", clock });
+check("через 31 минуту та же страница — уже новый переход", journey(r).hops.length, 2);
+
+console.log("\n— 14. Секунды: считается только видимое время");
+clock = makeClock(T0);
+r = run({ url: "https://www.futura.inc/a", referrer: "", store: {}, clock });
+clock.t += 20 * 1000;
+r.hide();                       // ушёл на другую вкладку
+clock.t += 10 * MIN;            // 10 минут страница скрыта — не в счёт
+r.show();
+clock.t += 5 * 1000;
+r.pagehide();                   // закрыл вкладку
+check("s = 20 + 5", JSON.parse(r.storage.futura_journey).hops[0].s, 25);
+clock.t += 7 * 1000;
+r.pagehide();
+check("после pagehide счётчик не растёт", JSON.parse(r.storage.futura_journey).hops[0].s, 25);
+
+console.log("\n— 15. Отправка формы докладывает секунды текущей страницы");
+clock = makeClock(T0);
+r = run({ url: "https://www.futura.inc/a", referrer: "", store: {}, clock });
+clock.t += 42 * 1000;
+r.submit();
+check("s в поле Journey", journey(r).hops[0].s, 42);
+
+console.log("\n— 16. Лимиты: 15 переходов");
+clock = makeClock(T0);
+jstore = {};
+for (let i = 0; i < 20; i++) {
+  r = run({ url: `https://www.futura.inc/p${i}`, referrer: "", store: jstore, clock });
+  jstore = r.storage;
+  clock.t += MIN;
+}
+j = journey(r);
+check("hops ≤ 15", j.hops.length, 15);
+check("самый старый отброшен", j.hops[0].u, "/p5");
+check("новейший последний", j.hops[14].u, "/p19");
+
+console.log("\n— 17. Лимиты: 3000 знаков");
+clock = makeClock(T0);
+jstore = {};
+const longTitle = "Я".repeat(200);
+for (let i = 0; i < 15; i++) {
+  r = run({ url: `https://www.futura.inc/${"x".repeat(150)}${i}`, referrer: "", store: jstore, title: longTitle, clock });
+  jstore = r.storage;
+  clock.t += MIN;
+}
+const raw = r.fieldsNow()["Journey"];
+check("JSON ≤ 3000 знаков", raw.length <= 3000, true);
+j = JSON.parse(raw);
+check("часть переходов отброшена", j.hops.length < 15, true);
+check("новейший остался", j.hops[j.hops.length - 1].u.endsWith("14"), true);
+check("ti обрезан до 80", j.hops[0].ti.length, 80);
+
+console.log("\n— 18. Приватное окно: localStorage бросает, Journey всё равно есть");
+try {
+  r = run({ url: "https://www.futura.inc/a", referrer: "", store: {}, title: "А", brokenStorage: true });
+  check("hops 1", journey(r).hops.length, 1);
+  check("Source-UTM жив", r.fields["Source-UTM"], "direct");
+} catch (e) { fails++; console.log("FAIL упал:", e.message); }
+
+console.log("\n— 19. Clarity-URL из кук, когда window.clarity нет");
+r = run({ url: "https://www.futura.inc/", referrer: "", store: {}, cookie: "a=1; _clck=usr1abc%7C2%7Cfx9%7C0%7C0; _clsk=ses2def%7C1765000000000%7C3%7C1%7Ck.clarity.ms%2Fcollect" });
+check("Clarity-URL", r.fields["Clarity-URL"], "https://clarity.microsoft.com/player/xyo9afhexi/usr1abc/ses2def");
+r = run({ url: "https://www.futura.inc/", referrer: "", store: {}, cookie: "_clck=usr1abc^2^fx9^0^0; _clsk=ses2def^1765^3^1^k" });
+check("Clarity-URL с разделителем ^", r.fields["Clarity-URL"], "https://clarity.microsoft.com/player/xyo9afhexi/usr1abc/ses2def");
+r = run({ url: "https://www.futura.inc/", referrer: "", store: {}, cookie: "_clck=usr1abc|2|fx9" });
+check("нет _clsk — пусто", r.fields["Clarity-URL"], "");
+
+console.log("\n— 20. Clarity-URL из window.clarity('metadata', cb)");
+const calls = [];
+const fakeClarity = (cmd, cb, wait) => {
+  calls.push([cmd, wait]);
+  if (cmd === "metadata") cb({ projectId: "xyo9afhexi", userId: "uMeta1", sessionId: "sMeta2", pageNum: 1 });
+};
+r = run({ url: "https://www.futura.inc/", referrer: "", store: {}, clarity: fakeClarity, cookie: "_clck=cookieU|2; _clsk=cookieS|1" });
+check("metadata побеждает куки", r.fields["Clarity-URL"], "https://clarity.microsoft.com/player/xyo9afhexi/uMeta1/sMeta2");
+check("вызов metadata с wait=false", JSON.stringify(calls[0]), JSON.stringify(["metadata", false]));
+r = run({ url: "https://www.futura.inc/", referrer: "", store: {},
+          clarity: (cmd, cb) => cb({ projectId: "otherproj", userId: "u9", sessionId: "s9", pageNum: 1 }) });
+check("projectId берётся из metadata", r.fields["Clarity-URL"], "https://clarity.microsoft.com/player/otherproj/u9/s9");
+r = run({ url: "https://www.futura.inc/", referrer: "", store: {}, clarity: () => { throw new Error("boom"); } });
+check("сломанный Clarity не роняет скрипт", r.fields["Clarity-URL"], "");
+
+console.log("\n— 21. Ни Clarity, ни кук — Clarity-URL пустой, но поле есть");
+r = run({ url: "https://www.futura.inc/", referrer: "", store: {} });
+check("поле Clarity-URL существует", "Clarity-URL" in r.fields, true);
+check("пустая строка", r.fields["Clarity-URL"], "");
+
+console.log("\n— 22. Clarity появился уже после загрузки — отправка формы подхватывает");
+let late = null;
+r = run({ url: "https://www.futura.inc/", referrer: "", store: {},
+          clarity: (cmd, cb) => { if (late) cb(late); } });
+check("до согласия пусто", r.fields["Clarity-URL"], "");
+late = { projectId: "xyo9afhexi", userId: "uLate", sessionId: "sLate", pageNum: 1 };
+r.submit();
+check("после submit — ссылка", r.fieldsNow()["Clarity-URL"], "https://clarity.microsoft.com/player/xyo9afhexi/uLate/sLate");
+
+console.log("\n— 23. Calendly: utm_term из Clarity, ручная метка не перезаписывается");
+r = run({ url: "https://www.futura.inc/", referrer: "", store: {}, clarity: fakeClarity });
+check("utm_term", new URL(r.calendly).searchParams.get("utm_term"), "clarity.uMeta1.sMeta2");
+r = run({ url: "https://www.futura.inc/", referrer: "", store: {}, clarity: fakeClarity,
+          linkHref: "https://calendly.com/a-karpenko-futura/30min?utm_term=manual-tag" });
+check("ручной utm_term остался", new URL(r.calendly).searchParams.get("utm_term"), "manual-tag");
+r = run({ url: "https://www.futura.inc/?utm_source=tg&utm_term=kw-from-ads", referrer: "", store: {}, clarity: fakeClarity });
+check("utm_term первого касания побеждает Clarity", new URL(r.calendly).searchParams.get("utm_term"), "kw-from-ads");
+r = run({ url: "https://www.futura.inc/", referrer: "", store: {} });
+check("без Clarity utm_term не появляется", new URL(r.calendly).searchParams.get("utm_term"), null);
+
+console.log("\n— 24. Calendly: при клике метка Clarity пересчитывается (сессия сменилась)");
+let meta = { projectId: "xyo9afhexi", userId: "uA", sessionId: "sOld", pageNum: 1 };
+r = run({ url: "https://www.futura.inc/", referrer: "", store: {}, clarity: (cmd, cb) => cb(meta) });
+check("при загрузке — старая сессия", new URL(r.calendly).searchParams.get("utm_term"), "clarity.uA.sOld");
+meta = { projectId: "xyo9afhexi", userId: "uA", sessionId: "sNew", pageNum: 2 };
+r.click();
+check("после клика — новая сессия", new URL(r.link.getAttribute("href")).searchParams.get("utm_term"), "clarity.uA.sNew");
 
 console.log(fails === 0 ? "\nВсе проверки прошли." : `\nПровалов: ${fails}`);
 process.exit(fails ? 1 : 0);

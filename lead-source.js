@@ -20,6 +20,13 @@
  * `calendly` перекладывает `utm_source` в ту же колонку реестра, что и формы.
  * Поэтому метки дописываются прямо в href кнопок «Calendly» (см. tagLink).
  *
+ * Заодно с формой едут два поля для карточки лида в чате:
+ *   Clarity-URL → точная ссылка на запись сессии в Microsoft Clarity
+ *                 (пусто, если Clarity не запускался: нет согласия, блокировщик);
+ *   Journey     → JSON с путём по страницам до заявки (см. recordHop):
+ *                 {"v":1,"visits":N,"hops":[{"u","h","ti","at","s"}]}.
+ * Ту же сессию Clarity кладём в utm_term ссылок на Calendly: `clarity.<user>.<session>`.
+ *
  * Подключение — одной строкой в Webflow, Site settings → Custom code →
  * Footer code, на каждом сайте:
  *   <script src="https://cdn.jsdelivr.net/gh/azhuravleva-beep/futura-inc-site-code@main/lead-source.js"></script>
@@ -129,6 +136,171 @@
     return "direct";
   }
 
+  // --- Clarity: какая сессия записи принадлежит этому человеку -------------
+
+  var CLARITY_PROJECT = "xyo9afhexi";
+  var ID_RE = /^[A-Za-z0-9_-]+$/;
+  var clarityMeta = null;
+
+  /**
+   * Спрашиваем у Clarity id пользователя и сессии. Сигнатура проверена по
+   * исходникам clarity-js: metadata(cb, wait = true, recall = false):
+   * cb получает {projectId, userId, sessionId, pageNum}. wait=false — отвечать
+   * сразу, не дожидаясь «апгрейда» сессии. Пока Clarity не загрузился, заглушка
+   * window.clarity складывает вызов в очередь, а когда загрузится — отвечает.
+   */
+  function askClarity() {
+    try {
+      if (typeof window.clarity !== "function") return;
+      window.clarity(
+        "metadata",
+        function (d) {
+          if (d && ID_RE.test(d.userId || "") && ID_RE.test(d.sessionId || "")) clarityMeta = d;
+        },
+        false
+      );
+    } catch (e) {
+      /* Clarity сломан или заблокирован — останется путь через куки */
+    }
+  }
+
+  function readCookie(name) {
+    try {
+      var parts = String(document.cookie || "").split(";");
+      for (var i = 0; i < parts.length; i++) {
+        var p = parts[i].replace(/^\s+/, "");
+        if (p.indexOf(name + "=") === 0) return p.slice(name.length + 1);
+      }
+    } catch (e) {
+      /* куки недоступны */
+    }
+    return "";
+  }
+
+  /** Первая часть куки Clarity. Разделитель — `^` (новые версии) или `|` (старые), возможно в %-кодировке. */
+  function cookieHead(name) {
+    return readCookie(name).split(/\||\^|%7C|%5E/i)[0];
+  }
+
+  /** {p, u, s} или null, если Clarity не запускался. */
+  function clarityIds() {
+    var u = clarityMeta && clarityMeta.userId;
+    var s = clarityMeta && clarityMeta.sessionId;
+    var p = clarityMeta && clarityMeta.projectId;
+    if (!u || !s) {
+      u = cookieHead("_clck");
+      s = cookieHead("_clsk");
+      p = "";
+    }
+    if (!ID_RE.test(u || "") || !ID_RE.test(s || "")) return null;
+    return { p: ID_RE.test(p || "") ? p : CLARITY_PROJECT, u: u, s: s };
+  }
+
+  function clarityUrl() {
+    var ids = clarityIds();
+    return ids ? "https://clarity.microsoft.com/player/" + ids.p + "/" + ids.u + "/" + ids.s : "";
+  }
+
+  // --- Journey: какие страницы человек прочитал до заявки -------------------
+
+  var JOURNEY = "futura_journey";
+  var VISIT_GAP = 30 * 60 * 1000; // новый визит — после 30 минут без открытых страниц
+  var MAX_HOPS = 15;
+  var MAX_JSON = 3000;
+  var journeyMem = null; // запасной экземпляр на случай, когда localStorage недоступен
+  var curAt = ""; // `at` страницы, к которой относится счётчик видимого времени
+  var visStart = null; // когда страница стала видимой (мс), null — сейчас скрыта
+
+  function readJourney() {
+    var j = null;
+    try {
+      var raw = window.localStorage.getItem(JOURNEY);
+      j = raw ? JSON.parse(raw) : null;
+    } catch (e) {
+      j = null;
+    }
+    if (!j || j.v !== 1 || !Array.isArray(j.hops)) j = journeyMem;
+    return j && j.v === 1 && Array.isArray(j.hops) ? j : { v: 1, visits: 0, hops: [] };
+  }
+
+  /** Не больше 15 переходов и 3000 знаков: лишнее отрезаем с головы, свежее остаётся. */
+  function serializeJourney(j) {
+    while (j.hops.length > MAX_HOPS) j.hops.shift();
+    var s = JSON.stringify(j);
+    while (s.length > MAX_JSON && j.hops.length) {
+      j.hops.shift();
+      s = JSON.stringify(j);
+    }
+    return s;
+  }
+
+  function writeJourney(j) {
+    var s = serializeJourney(j);
+    journeyMem = j;
+    try {
+      window.localStorage.setItem(JOURNEY, s);
+    } catch (e) {
+      /* приватное окно — переживём, останется копия в памяти до смены страницы */
+    }
+    return s;
+  }
+
+  /** Записывает открытую страницу. Путь без query: в адресе бывают email и телефон. */
+  function recordHop() {
+    var now = Date.now();
+    var j = readJourney();
+    var last = j.hops[j.hops.length - 1];
+    var u = window.location.pathname;
+    var h = String(window.location.hostname || "").replace(/^www\./, "");
+    var lastMs = last ? Date.parse(last.at) : NaN;
+
+    if (!j.visits) j.visits = 1;
+    else if (last && now - lastMs > VISIT_GAP) j.visits++;
+
+    if (last && last.u === u && last.h === h && now - lastMs <= VISIT_GAP) {
+      curAt = last.at; // перезагрузка той же страницы — новый переход не нужен
+    } else {
+      curAt = new Date(now).toISOString();
+      j.hops.push({ u: u.slice(0, 200), h: h, ti: String(document.title || "").slice(0, 80), at: curAt, s: 0 });
+    }
+    writeJourney(j);
+    visStart = document.visibilityState === "hidden" ? null : now;
+  }
+
+  /** Докладывает в запись текущей страницы секунды, пока она была видна. */
+  function tickVisible() {
+    if (visStart === null || !curAt) return;
+    var now = Date.now();
+    var sec = Math.floor((now - visStart) / 1000);
+    if (sec <= 0) return;
+    visStart = now;
+    var j = readJourney();
+    for (var i = j.hops.length - 1; i >= 0; i--) {
+      if (j.hops[i].at === curAt) {
+        j.hops[i].s = (j.hops[i].s || 0) + sec;
+        writeJourney(j);
+        return;
+      }
+    }
+  }
+
+  function trackVisibility() {
+    document.addEventListener("visibilitychange", function () {
+      if (document.visibilityState === "hidden") {
+        tickVisible();
+        visStart = null;
+      } else if (visStart === null) {
+        visStart = Date.now();
+      }
+    });
+    if (window.addEventListener) {
+      window.addEventListener("pagehide", function () {
+        tickVisible();
+        visStart = null;
+      });
+    }
+  }
+
   // --- ссылки на Calendly ---------------------------------------------------
 
   /** Хост ссылки — сам calendly.com или его поддомен. */
@@ -167,7 +339,14 @@
     // У брони нет поля Source-Page, а знать, с какой страницы пошли на звонок,
     // нужно ровно так же — кладём путь страницы в utm_content.
     set("utm_content", window.location.pathname);
-    set("utm_term", touch.utm && touch.utm.utm_term);
+    // Сессия Clarity — только если нет ни ручной метки, ни метки первого касания.
+    // Свою же прежнюю метку (сессия могла смениться) пересчитываем при каждом вызове.
+    var ids = clarityIds();
+    var term = (touch.utm && touch.utm.utm_term) || (ids ? "clarity." + ids.u + "." + ids.s : "");
+    if (/^clarity\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(url.searchParams.get("utm_term") || "")) {
+      if (term) url.searchParams.delete("utm_term");
+    }
+    set("utm_term", term);
 
     link.setAttribute("href", url.toString());
   }
@@ -202,6 +381,10 @@
     // Посадочная первого визита — её читает сборка карточки в Asana.
     setField(form, "Source-Landing", touch.landing || (window.location.pathname + window.location.search));
 
+    // Для карточки лида в чате: запись сессии и путь по страницам.
+    setField(form, "Clarity-URL", clarityUrl());
+    setField(form, "Journey", serializeJourney(readJourney()));
+
     // Ниже — в raw_json, для разбора руками.
     setField(form, "Source-First-At", touch.at || "");
     setField(form, "Source-First-Page", touch.page || "");
@@ -219,6 +402,9 @@
   }
 
   function start() {
+    askClarity();
+    recordHop();
+    trackVisibility();
     fillAll();
 
     // Формы внутри попапов и CMS-списков появляются позже — добираем их.
@@ -238,7 +424,11 @@
     document.addEventListener(
       "submit",
       function (e) {
-        if (e.target && e.target.tagName === "FORM") fill(e.target, firstTouch());
+        if (e.target && e.target.tagName === "FORM") {
+          askClarity();
+          tickVisible(); // секунды текущей страницы должны попасть в заявку
+          fill(e.target, firstTouch());
+        }
       },
       true
     );
@@ -250,7 +440,10 @@
       function (e) {
         var node = e.target;
         while (node && node.tagName !== "A") node = node.parentNode;
-        if (node && node.tagName === "A") tagLink(node, firstTouch());
+        if (node && node.tagName === "A") {
+          askClarity();
+          tagLink(node, firstTouch());
+        }
       },
       true
     );

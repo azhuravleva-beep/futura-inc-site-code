@@ -52,8 +52,21 @@ https://purge.jsdelivr.net/gh/azhuravleva-beep/futura-inc-site-code@main/service
 Метку, проставленную руками (ссылка в рассылке, аутриче, подписи), скрипт
 не трогает.
 
+Для карточки лида в чате форма получает ещё два скрытых поля. `Clarity-URL` —
+`https://clarity.microsoft.com/player/xyo9afhexi/<userId>/<sessionId>`, id берутся
+из `window.clarity("metadata", cb, false)`, а если Clarity не отвечает — из кук
+`_clck` и `_clsk`; пусто, когда Clarity не запускался (нет согласия, блокировщик).
+`Journey` — JSON `{"v":1,"visits":N,"hops":[{"u","h","ti","at","s"}]}` с путём по
+страницам (хранится в localStorage `futura_journey`: путь без query, не больше
+15 переходов и 3000 знаков, `s` — секунды, пока страница была видна). Та же сессия
+Clarity дописывается в Calendly-ссылки как `utm_term=clarity.<userId>.<sessionId>`,
+но только если нет ни ручного `utm_term`, ни `utm_term` первого касания.
+localStorage у каждого домена свой, поэтому путь не переходит между futura.inc
+и futura.law.
+
 Проверки: `node test-lead-source.mjs` — Perplexity, возврат прямым заходом,
-UTM, ysclid, внутренний переход, приватное окно, кнопка Calendly.
+UTM, ysclid, внутренний переход, приватное окно, кнопка Calendly, Journey
+(визиты, перезагрузка, лимиты, секунды) и Clarity-URL (метаданные, куки, пусто).
 
 ### ⚠️ Порядок обновления: сначала файл, сразу следом версия в Webflow
 
